@@ -19,15 +19,23 @@
 #      bash lambda_session.sh levers  8 16   # root levers at the given rates (pick from E1)
 #      bash lambda_session.sh admission 8 16 # shed / defer / ramped defer / drain, 4 replicates
 #      bash lambda_session.sh rows           # datasheet rows + power tables for everything so far
+#      bash lambda_session.sh mono           # single-GPU baseline: stops the pairs, E1 on 8 lone GPUs
+#      bash lambda_session.sh controller ... # grid-event controller runs (cloud/jade_controller.py)
 #      bash lambda_session.sh down           # stop all, reset GPUs, tar the results
 #    The servers keep running between steps (they are started in the
 #    background), so run the steps inside tmux.
 #
-#  LEVERS STEP (one lever per pair, all at once):
-#      pair 0: power cap on PREFILL GPU   ($CAPS, default 300 225 150 W)
-#      pair 1: power cap on DECODE GPU    ($CAPS)
-#      pair 2: clock lock on PREFILL GPU  ($CLOCKS, default 1100 810 MHz)
-#      pair 3: clock lock on DECODE GPU   ($CLOCKS)
+#  LEVERS STEP. Two modes (LEVER_MODE):
+#    replicate (default, session v2, 1 Dec 2026): EVERY pair runs the SAME lever
+#      list ($REP_EVENTS) -> four replicates per row. The 11 Nov run had one pair
+#      per lever, so no replicates; this closes that gap.
+#    perpair (the 11 Nov layout): pair 0 caps prefill, pair 1 caps decode,
+#      pair 2 locks the prefill clock, pair 3 the decode clock.
+#
+#  SEEDS. Each step draws its requests from its own seed (step offset + pair).
+#  Why: the same seed replays the same prompts, and vLLM's prefix cache then
+#  skips their prefill -- on 11 Nov pair 0's repeat run drew 64 W on prefill
+#  instead of ~110 W for exactly this reason.
 #
 #  RESULTS: ~/jade_runs/session_<date>/pair<k>/<step>/   (~/jade_runs/current points to it)
 #  NEEDS: lambda_dev_setup.sh run first on this VM.
@@ -46,6 +54,12 @@ CAPS="${CAPS:-300 225 150}"
 CLOCKS="${CLOCKS:-1100 810}"
 E1_RATES="${E1_RATES:-0.5 1 2 4 8 16 24 32}"
 INTERF_RATE="${INTERF_RATE:-8}"
+LEVER_MODE="${LEVER_MODE:-replicate}"
+# Replicate list: the levers that BIND (11 Nov showed decode caps of 300/225 W never bind
+# because decode draws ~200 W, and prefill cap 300 W barely binds), ordered gentle first.
+REP_EVENTS="${REP_EVENTS:-clock:decode:1100 clock:decode:810 cap:decode:150 clock:prefill:1100 clock:prefill:810 cap:prefill:225 cap:prefill:150}"
+# Seed offset per step (see SEEDS above). Pair k adds k.
+SEED_E1=650; SEED_LEVERS=1650; SEED_ADM=2650; SEED_MONO=3650; SEED_CTRL=4650
 
 export CUDA_DEVICE_ORDER=PCI_BUS_ID      # CUDA index = NVML index = nvidia-smi index
 export HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false
@@ -194,7 +208,7 @@ e1)
   # E1 on the new hardware: power and latency vs load. Four pairs = four
   # replicates (different request draws: seed 650+k). Sets the rates for the
   # lever steps and decides which SPORC findings stand.
-  run_pairs 'mkdir -p $L/e1; python '"$WORK"'/jade_loadgen.py --url localhost:$XP --model '"$MODEL"' --trace '"$TRACE"' --rates '"$E1_RATES"' --seed $((650+k)) --out-dir $L/e1 > $L/e1/summary.txt 2>&1'
+  run_pairs 'mkdir -p $L/e1; python '"$WORK"'/jade_loadgen.py --url localhost:$XP --model '"$MODEL"' --trace '"$TRACE"' --rates '"$E1_RATES"' --seed $(('"$SEED_E1"'+k)) --out-dir $L/e1 > $L/e1/summary.txt 2>&1'
   for k in $(seq 0 $((NPAIRS-1))); do
     d="$S/pair$k/e1"; ln -sf ../power.csv "$d/e1_power.csv"
     echo "=== pair $k"; grep -E "^ +[0-9.]+ all" "$d/summary.txt"
@@ -208,6 +222,7 @@ levers)
   [ $# -ge 1 ] || { echo "usage: $0 levers <rate> [rate ...]"; exit 1; }
   RATES="$*"
   ev_for() {   # events for pair k
+    if [ "$LEVER_MODE" = replicate ]; then echo "$REP_EVENTS"; return; fi
     case $1 in
       0) for c in $CAPS; do printf "cap:prefill:%s " $c; done ;;
       1) for c in $CAPS; do printf "cap:decode:%s " $c; done ;;
@@ -215,11 +230,13 @@ levers)
       3) for c in $CLOCKS; do printf "clock:decode:%s " $c; done ;;
     esac; }
   for k in $(seq 0 $((NPAIRS-1))); do echo "pair $k: $(ev_for $k)"; done
+  n_ev=$(echo $(ev_for 0) | wc -w); n_r=$(echo $RATES | wc -w)
+  echo ">>> $LEVER_MODE mode: $((n_ev * n_r)) events per pair, ~$((n_ev * n_r * 11 / 2)) min"
   # Different seeds per pair; jade_e3.py resets its GPUs to default in a finally block.
-  run_pairs 'mkdir -p $L/levers; python '"$WORK"'/jade_e3.py --proxy localhost:$AP --model '"$MODEL"' --trace '"$TRACE"' --rates '"$RATES"' --events $(ev_for $k) --prefill-gpu $PG --decode-gpu $DG --seed $((650+k)) --out-dir $L/levers > $L/levers/console.txt 2>&1'
+  run_pairs 'mkdir -p $L/levers; python '"$WORK"'/jade_e3.py --proxy localhost:$AP --model '"$MODEL"' --trace '"$TRACE"' --rates '"$RATES"' --events $(ev_for $k) --prefill-gpu $PG --decode-gpu $DG --seed $(('"$SEED_LEVERS"'+k)) --out-dir $L/levers > $L/levers/console.txt 2>&1'
   reset_gpus
   for k in $(seq 0 $((NPAIRS-1))); do echo "=== pair $k"; grep -E "^  ev|!!!" "$S/pair$k/levers/console.txt"; done
-  echo ">>> Next: bash $0 rows   (or admission)"
+  echo ">>> Next: bash $0 admission <rates>   (or rows)"
   ;;
 # ----------------------------------------------------------------------
 admission)
@@ -227,8 +244,51 @@ admission)
   RATES="$*"
   # Same events and rates on all four pairs = four replicates per row. This is
   # the answer to the SPORC caveat that p99 rested on 13-83 requests per window.
-  run_pairs 'mkdir -p $L/admission_ev; python '"$WORK"'/jade_e3.py --proxy localhost:$AP --model '"$MODEL"' --trace '"$TRACE"' --rates '"$RATES"' --events shed_reject shed_defer shed_defer_ramp drain --seed $((650+k)) --out-dir $L/admission_ev > $L/admission_ev/console.txt 2>&1'
+  run_pairs 'mkdir -p $L/admission_ev; python '"$WORK"'/jade_e3.py --proxy localhost:$AP --model '"$MODEL"' --trace '"$TRACE"' --rates '"$RATES"' --events shed_reject shed_defer shed_defer_ramp drain --seed $(('"$SEED_ADM"'+k)) --out-dir $L/admission_ev > $L/admission_ev/console.txt 2>&1'
   for k in $(seq 0 $((NPAIRS-1))); do echo "=== pair $k"; grep -E "^  ev|!!!" "$S/pair$k/admission_ev/console.txt"; done
+  ;;
+# ----------------------------------------------------------------------
+mono)
+  # SINGLE-GPU BASELINE ("monolithic"): one ordinary vLLM per GPU, no KV hand-off,
+  # prefill and decode on the same card. Same E1 sweep as the pairs, so the
+  # question "what does splitting cost in watts and latency?" is answered on this
+  # hardware (SPORC said ~25 % more energy per request when split, but SPORC's
+  # pair was crippled by a slow KV path). 8 GPUs = 8 replicates.
+  # This STOPS the pair servers. Run `up` again afterwards if more pair steps follow.
+  echo ">>> stopping pair servers"
+  for f in "$S"/pair*/{prefill,decode,proxy,admission}.pid; do
+    [ -f "$f" ] && { kill -TERM -- -"$(cat "$f")" 2>/dev/null || kill -TERM "$(cat "$f")" 2>/dev/null; }
+  done
+  sleep 10; pkill -9 -u "$USER" -f "vllm serve" 2>/dev/null; sleep 5
+  NG=$((2*NPAIRS)); M="$S/mono"; mkdir -p "$M"
+  setsid nohup python "$WORK/jade_power_sampler.py" --gpus $(seq 0 $((NG-1))) --roles $(for g in $(seq 0 $((NG-1))); do printf "mono%s " $g; done) \
+    --hz 20 --max-s 86400 --out "$M/power.csv" > "$M/sampler.log" 2>&1 < /dev/null &
+  echo $! > "$M/sampler.pid"
+  pids=()
+  for g in $(seq 0 $((NG-1))); do
+    CUDA_VISIBLE_DEVICES=$g setsid nohup vllm serve "$MODEL" --port $((8500+g)) --gpu-memory-utilization 0.6 \
+      > "$M/mono$g.log" 2>&1 < /dev/null &
+    echo $! > "$M/mono$g.pid"; pids+=($!)
+  done
+  for g in $(seq 0 $((NG-1))); do wait_up $((8500+g)) "${pids[$g]}" "$M/mono$g.log" || exit 1; done
+  echo ">>> $NG single-GPU servers up; E1 sweep on each"
+  lpids=()
+  for g in $(seq 0 $((NG-1))); do
+    mkdir -p "$M/gpu$g"
+    python "$WORK/jade_loadgen.py" --url localhost:$((8500+g)) --model "$MODEL" --trace "$TRACE" --rates $E1_RATES \
+      --seed $((SEED_MONO+g)) --out-dir "$M/gpu$g" > "$M/gpu$g/summary.txt" 2>&1 &
+    lpids+=($!)
+  done
+  for p in "${lpids[@]}"; do wait $p; done
+  # Power table per GPU: the sampler logged all 8 GPUs in one file; the plot script
+  # groups by GPU, so each gpu dir gets a link to the shared file.
+  for g in $(seq 0 $((NG-1))); do
+    d="$M/gpu$g"; ln -sf ../power.csv "$d/e1_power.csv"
+    echo "=== gpu $g (mono)"; grep -E "^ +[0-9.]+ all" "$d/summary.txt"
+    python "$WORK/jade_smoke_plot.py" --dir "$d" --prefix e1_ > "$d/power_summary.txt" 2>&1
+    grep -E "^rate_.* $g mono" "$d/power_summary.txt" || true
+  done
+  echo ">>> mono done. The pair servers are STOPPED: run 'bash $0 up' before any pair step."
   ;;
 # ----------------------------------------------------------------------
 rows)
@@ -243,7 +303,7 @@ rows)
   ;;
 # ----------------------------------------------------------------------
 down)
-  for f in "$S"/pair*/*.pid; do
+  for f in "$S"/pair*/*.pid "$S"/mono/*.pid; do
     [ -f "$f" ] || continue
     pid=$(cat "$f"); kill -TERM -- -"$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null   # whole process group
   done
@@ -253,7 +313,7 @@ down)
   reset_gpus
   nvidia-smi --query-gpu=index,power.limit,memory.used --format=csv,noheader
   cd ~/jade_runs && tar czf "$(basename "$S").tgz" --exclude='*.log' "$(basename "$S")" \
-    && tar czf "$(basename "$S")_logs.tgz" "$(basename "$S")"/pair*/*.log
+    && tar czf "$(basename "$S")_logs.tgz" "$(basename "$S")"/pair*/*.log $(ls -d "$(basename "$S")"/mono 2>/dev/null | sed 's#$#/*.log#')
   ls -lh ~/jade_runs/*.tgz
   echo ">>> copy both .tgz files home, then TERMINATE the instance."
   ;;
