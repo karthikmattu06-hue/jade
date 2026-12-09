@@ -62,5 +62,6 @@ for k in range(4):
         row['n_hold'] = len(lat(tc, tr, 'ttft_ms'))
         row['ok_frac_all'] = sum(r['status']=='ok' for r in er)/max(1,sum(r['status']!='http429' for r in er))
         out.append(row)
-w = csv.DictWriter(open('events.csv','w',newline=''), fieldnames=list(out[0])); w.writeheader(); w.writerows(out)
+with open('events.csv', 'w', newline='') as fh:   # closed on exit: an unclosed file lost its tail when imported
+    w = csv.DictWriter(fh, fieldnames=list(out[0])); w.writeheader(); w.writerows(out)
 print(len(out), 'events')
