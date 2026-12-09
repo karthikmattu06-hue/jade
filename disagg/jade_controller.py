@@ -40,7 +40,11 @@ the cheapest "generator" of negawatts is dispatched first.
   rung 3  prefill SM clock 1100 MHz  ~ -15 W at 8 req/s ... -72 W at 24, TTFT +4-15 %
   rung 4  prefill SM clock  810 MHz  ~ -10 W more
   rung 5  defer flex requests        ~ -20 to -50 W, flex users wait
-  rung 6  drain (reject all tiers)   ~ -270 W, nobody is served
+  rung 6  defer flex + standard      ~ -35 W more, standard users wait too   (added 9 Dec)
+  rung 7  drain (reject all tiers)   ~ -270 W, nobody is served
+  9 Dec, first real run: without rung 6, rungs 1-5 barely reached a 40 % cut at 16
+  req/s, so the ladder fell through to drain and rejected 1,000-2,500 requests in 6
+  of 8 runs. Rung 6 closes that gap without turning anyone away.
   Watts per rung are only used for hysteresis (should we step back down?); the
   loop itself acts on MEASURED power.
 
@@ -49,7 +53,8 @@ power cap is itself a feedback controller inside the GPU)
   measured P = mean of the last 5 one-second NVML power readings, both GPUs
   step UP one rung   if P > target + TOL_W for 3 s in a row, and 8 s since the last move
                      (> the 5 s averaging window, so a step is seen before the next one)
-  step DOWN one rung if P < target - 0.8 * (that rung's watts), 10 s since the last move
+  step DOWN one rung if P < target - 1.0 * (that rung's watts), 15 s since the last move
+                     (9 Dec: 0.8 and 10 s made the ladder hunt, up to 9 round trips L0<->L1)
   latency guard      if premium TTFT p90 over the last 15 s > --slo-ms, step down one
                      rung and do not step up again for 15 s (premium users come first)
 
@@ -93,17 +98,19 @@ JADE_RUNGS = [
     ("prefill_clock_1100", 40),
     ("prefill_clock_810", 10),
     ("defer_flex", 35),
+    ("defer_flex_standard", 35),
     ("drain", 270),
 ]
 SHED_RUNGS = [("reject_flex", 35), ("reject_flex_standard", 70), ("drain", 270)]
 
 
 def jade_settings(level):
-    """Lever settings at ladder level 0..6 (0 = nothing pulled)."""
+    """Lever settings at ladder level 0..7 (0 = nothing pulled)."""
     return {
         "decode_mhz": 810 if level >= 2 else 1100 if level >= 1 else None,
         "prefill_mhz": 810 if level >= 4 else 1100 if level >= 3 else None,
-        "admission": "drain" if level >= 6 else "defer_flex" if level >= 5 else "none",
+        "admission": ("drain" if level >= 7 else "defer_flex_standard" if level >= 6
+                      else "defer_flex" if level >= 5 else "none"),
     }
 
 
@@ -117,6 +124,7 @@ ADMISSION_CMDS = {
     "reject_flex":          {"shed": ["flex"], "mode": "reject"},
     "reject_flex_standard": {"shed": ["flex", "standard"], "mode": "reject"},
     "defer_flex":           {"shed": ["flex"], "mode": "defer"},
+    "defer_flex_standard":  {"shed": ["flex", "standard"], "mode": "defer"},
     "drain":                {"shed": ["premium", "standard", "flex"], "mode": "reject"},
 }
 
@@ -155,6 +163,8 @@ class FakePower:
         adm = s["admission"]
         if adm in ("reject_flex", "defer_flex"):
             pre -= 35
+        elif adm == "defer_flex_standard":
+            pre -= 70
         elif adm == "reject_flex_standard":
             pre -= 70
         elif adm == "drain":
@@ -182,7 +192,7 @@ class Controller:
 
     async def admission(self, name, note, ramp_s=0.0):
         body = dict(ADMISSION_CMDS[name], note=note)
-        if name == "none" and ramp_s > 0:
+        if ramp_s > 0:
             body["ramp_s"] = ramp_s
         await control(self.session, self.a.proxy, body)
 
@@ -197,7 +207,8 @@ class Controller:
     async def apply(self, new, note, now):
         """Move the levers from self.settings to `new`, issuing only the changes."""
         old = self.settings
-        leaving_defer = old["admission"] == "defer_flex" and new["admission"] not in ("defer_flex", "drain")
+        DEFERS = ("defer_flex", "defer_flex_standard")
+        leaving_defer = old["admission"] in DEFERS and new["admission"] not in DEFERS + ("drain",)
         if leaving_defer and self.a.policy == "jade_capacity" and self.a.capacity - self.a.rate < 0.5:
             return "hold_backlog"                  # no spare capacity: change nothing, keep deferring
         for pool in ("decode", "prefill"):
@@ -209,7 +220,8 @@ class Controller:
                     await self.root.smi(self.root.gpus[pool], "-lgc", f"{new[k]},{new[k]}", note=note)
         if new["admission"] != old["admission"]:
             ramp_s = 0.0
-            if leaving_defer and self.a.policy == "jade_capacity":
+            narrowing = old["admission"] == "defer_flex_standard" and new["admission"] == "defer_flex"
+            if (leaving_defer or narrowing) and self.a.policy == "jade_capacity":
                 # Spread the backlog so that live load + backlog/ramp_s stays at capacity:
                 # ramp_s = held / (capacity - rate). 9 Dec: 640 held at 16 req/s -> 80 s.
                 held = await self.held()
@@ -282,8 +294,8 @@ class Controller:
         if (over and now - self.over_since >= 3 and now - self.last_move >= 8
                 and self.level < self.max_level and now >= self.guard_until):
             return await self.set_level(self.level + 1, now, f"P {P:.0f} > T {target:.0f}")
-        if (self.level > 0 and now - self.last_move >= 10
-                and P < target - 0.8 * self.rungs[self.level - 1][1]):
+        if (self.level > 0 and now - self.last_move >= 15
+                and P < target - 1.0 * self.rungs[self.level - 1][1]):
             r = await self.set_level(self.level - 1, now, f"P {P:.0f} << T {target:.0f}")
             return r if r != "hold_backlog" else ""
         return ""
@@ -395,7 +407,7 @@ def main():
     ap.add_argument("--rate", type=float, default=16.0, help="steady load, req/s")
     ap.add_argument("--interval-s", type=float, default=15.0, help="seconds per 5-min market interval")
     ap.add_argument("--base-s", type=float, default=90.0)
-    ap.add_argument("--post-s", type=float, default=240.0, help="after the signal: release and recovery")
+    ap.add_argument("--post-s", type=float, default=360.0, help="after the signal: release and recovery (a capacity-sized ramp can take minutes)")
     ap.add_argument("--tail-s", type=float, default=120.0)
     ap.add_argument("--price-lo", type=float, default=200.0)
     ap.add_argument("--price-hi", type=float, default=1000.0)
@@ -412,7 +424,7 @@ def main():
     ap.add_argument("--tier-mix", type=float, nargs=3, default=[1, 1, 1])
     ap.add_argument("--max-prompt", type=int, default=4096)
     ap.add_argument("--max-out", type=int, default=512)
-    ap.add_argument("--timeout-s", type=float, default=600.0)
+    ap.add_argument("--timeout-s", type=float, default=1500.0, help="client timeout; deferred requests can wait many minutes")
     ap.add_argument("--seed", type=int, default=4650)
     ap.add_argument("--fake-power", action="store_true", help="offline test only")
     ap.add_argument("--out-dir", required=True)

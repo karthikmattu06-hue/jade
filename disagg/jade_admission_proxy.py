@@ -90,24 +90,38 @@ class State:
 def release_all(st):
     """Resolve every waiting future: all held requests proceed now."""
     while st.queue:
-        fut = st.queue.popleft()
+        _, fut = st.queue.popleft()
         if not fut.done():
             fut.set_result(True)
 
 
-async def ramp_release(st, ramp_s):
-    """Let the backlog go one request at a time, evenly spaced over ramp_s.
-    The spacing is fixed when the ramp starts (backlog size / ramp length)."""
-    n = len(st.queue)
-    gap = ramp_s / n
-    for _ in range(n):
-        while st.queue and st.queue[0].done():       # skip requests that already timed out
-            st.queue.popleft()
-        if not st.queue:
-            break
-        st.queue.popleft().set_result(True)
-        await asyncio.sleep(gap)
-    release_all(st)             # anything that slipped in meanwhile (should be none)
+def take_unshed(st):
+    """Remove from the queue (keeping order) the held requests whose tier is no
+    longer shed, and return their futures. Used when a defer event narrows, e.g.
+    from {flex, standard} to {flex}: standard goes, flex stays held. (11 Dec / 9 Dec
+    controller ladder rung 6 -> 5.)"""
+    keep, out = collections.deque(), []
+    while st.queue:
+        tier, fut = st.queue.popleft()
+        (keep.append((tier, fut)) if tier in st.shed else out.append(fut))
+    st.queue = keep
+    return out
+
+
+async def ramp_release(st, ramp_s, futs=None):
+    """Let a backlog go one request at a time, evenly spaced over ramp_s, oldest
+    first. futs=None: the whole queue (event over). The spacing is fixed when the
+    ramp starts (backlog size / ramp length)."""
+    if futs is None:
+        futs = [f for _, f in st.queue]; st.queue.clear()
+    futs = [f for f in futs if not f.done()]       # skip requests that already timed out
+    if not futs:
+        return
+    gap = ramp_s / len(futs)
+    for f in futs:
+        if not f.done():
+            f.set_result(True)
+            await asyncio.sleep(gap)
 
 
 async def control(request):
@@ -122,6 +136,7 @@ async def control(request):
     except Exception:
         return web.json_response({"error": f"bad command; tiers {TIERS}, mode reject|defer, ramp_s >= 0"}, status=400)
     st.shed, st.mode = shed, mode
+    n_held = len(st.queue)
     if not shed:                # event over: let the backlog go
         if st.ramp_task and not st.ramp_task.done():
             st.ramp_task.cancel()                    # a new release replaces an unfinished ramp
@@ -129,7 +144,16 @@ async def control(request):
             st.ramp_task = asyncio.create_task(ramp_release(st, ramp_s))
         else:
             release_all(st)     # every held request goes at once (the rebound)
-    st.log_cmd(f"{cmd.get('note', '')}{f' [ramp {ramp_s:g}s, {len(st.queue)} held]' if not shed and ramp_s else ''}")
+    else:                       # event narrowed: release only the tiers no longer shed
+        futs = take_unshed(st)
+        if futs:
+            if ramp_s > 0:
+                asyncio.create_task(ramp_release(st, ramp_s, futs))
+            else:
+                for f in futs:
+                    if not f.done():
+                        f.set_result(True)
+    st.log_cmd(f"{cmd.get('note', '')}{f' [ramp {ramp_s:g}s, {n_held} held]' if ramp_s else ''}")
     print(f"[admission] {time.strftime('%H:%M:%S')} shed={sorted(shed)} mode={mode} "
           f"inflight={st.inflight} held={st.held}", flush=True)
     return web.json_response(st.snapshot())
@@ -151,7 +175,7 @@ async def forward(request):
             return web.json_response({"error": "shed by jade admission control"}, status=429)
         st.held += 1; m0 = time.perf_counter()
         fut = asyncio.get_running_loop().create_future()
-        st.queue.append(fut)
+        st.queue.append((tier, fut))
         try:                                   # wait for release, but not forever
             await asyncio.wait_for(asyncio.shield(fut), timeout=st.max_hold_s)
         except asyncio.TimeoutError:

@@ -177,7 +177,7 @@ up)
       --prefiller-hosts localhost --prefiller-ports $(pport $k) \
       --decoder-hosts localhost --decoder-ports $(dport $k) > "$L/proxy.log" 2>&1 < /dev/null &
     echo $! > "$L/proxy.pid"
-    setsid nohup python "$WORK/jade_admission_proxy.py" --port $(aport $k) --upstream localhost:$(xport $k) \
+    setsid nohup python "$WORK/jade_admission_proxy.py" --port $(aport $k) --upstream localhost:$(xport $k) --max-hold-s 1200 \
       --log-dir "$L/admission" > "$L/admission.log" 2>&1 < /dev/null &
     echo $! > "$L/admission.pid"
   done
@@ -263,13 +263,16 @@ controller)
   [ $# -ge 1 ] || { echo "usage: $0 controller <signal.csv> [rate req/s, default 16]"; exit 1; }
   SIG=$(readlink -f "$1"); RATE="${2:-16}"; ROT="${CTRL_ROTATIONS:-4}"
   NAME=$(basename "$SIG" .csv | sed 's/ercot_hbhubavg_//; s/_event//')
-  POLS=(uniform_cap shed_only jade_instant jade_capacity)
-  echo ">>> $NAME at $RATE req/s, $ROT rotation(s), ~17 min each"
+  # CTRL_POLICIES picks a subset, e.g. "jade_instant jade_capacity": pairs then cycle
+  # through that list, so 2 policies x 4 pairs x 2 rotations = 4 runs each.
+  read -r -a POLS <<< "${CTRL_POLICIES:-uniform_cap shed_only jade_instant jade_capacity}"
+  NP=${#POLS[@]}
+  echo ">>> $NAME at $RATE req/s, $ROT rotation(s) of: ${POLS[*]}, ~19 min each"
   for r in $(seq 0 $((ROT-1))); do
-    echo ">>> rotation $r: $(for k in $(seq 0 $((NPAIRS-1))); do printf "pair%s=%s " $k ${POLS[$(( (k + r) % 4 ))]}; done)"
-    run_pairs 'POL=${POLS[$(( (k + r) % 4 ))]}; D=$L/ctrl_'"$NAME"'_r'"$r"'_$POL; mkdir -p $D; python '"$WORK"'/jade_controller.py --policy $POL --proxy localhost:$AP --model '"$MODEL"' --trace '"$TRACE"' --signal '"$SIG"' --rate '"$RATE"' --prefill-gpu $PG --decode-gpu $DG --seed $(('"$SEED_CTRL"' + 10*'"$r"' + k)) --out-dir $D > $D/console.txt 2>&1'
+    echo ">>> rotation $r: $(for k in $(seq 0 $((NPAIRS-1))); do printf "pair%s=%s " $k ${POLS[$(( (k + r) % NP ))]}; done)"
+    run_pairs 'POL=${POLS[$(( (k + r) % NP ))]}; D=$L/ctrl_'"$NAME"'${CTRL_TAG:-}_r'"$r"'_$POL; mkdir -p $D; python '"$WORK"'/jade_controller.py --policy $POL --proxy localhost:$AP --model '"$MODEL"' --trace '"$TRACE"' --signal '"$SIG"' --rate '"$RATE"' --prefill-gpu $PG --decode-gpu $DG --seed $(('"$SEED_CTRL"' + 10*'"$r"' + k)) --out-dir $D > $D/console.txt 2>&1'
     reset_gpus
-    for k in $(seq 0 $((NPAIRS-1))); do tail -n 1 "$S"/pair$k/ctrl_"$NAME"_r"$r"_*/console.txt; done
+    for k in $(seq 0 $((NPAIRS-1))); do tail -n 1 "$S"/pair$k/ctrl_"$NAME"${CTRL_TAG:-}_r"$r"_*/console.txt; done
     sleep 20
   done
   ;;
