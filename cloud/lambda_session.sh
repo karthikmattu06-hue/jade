@@ -20,7 +20,9 @@
 #      bash lambda_session.sh admission 8 16 # shed / defer / ramped defer / drain, 4 replicates
 #      bash lambda_session.sh rows           # datasheet rows + power tables for everything so far
 #      bash lambda_session.sh mono           # single-GPU baseline: stops the pairs, E1 on 8 lone GPUs
-#      bash lambda_session.sh controller ... # grid-event controller runs (cloud/jade_controller.py)
+#      bash lambda_session.sh controller <signal.csv> [rate]
+#                                            # grid-event control: 4 policies, one per pair, rotated
+#                                            # CTRL_ROTATIONS times (default 4) so each policy runs on each pair
 #      bash lambda_session.sh down           # stop all, reset GPUs, tar the results
 #    The servers keep running between steps (they are started in the
 #    background), so run the steps inside tmux.
@@ -251,6 +253,25 @@ admission)
   # the answer to the SPORC caveat that p99 rested on 13-83 requests per window.
   run_pairs 'mkdir -p $L/admission_ev; python '"$WORK"'/jade_e3.py --proxy localhost:$AP --model '"$MODEL"' --trace '"$TRACE"' --rates '"$RATES"' --events shed_reject shed_defer shed_defer_ramp drain --seed $(('"$SEED_ADM"'+k)) --out-dir $L/admission_ev > $L/admission_ev/console.txt 2>&1'
   for k in $(seq 0 $((NPAIRS-1))); do echo "=== pair $k"; grep -E "^  ev|!!!" "$S/pair$k/admission_ev/console.txt"; done
+  ;;
+# ----------------------------------------------------------------------
+controller)
+  # GRID-EVENT CONTROL (disagg/jade_controller.py). The same price signal and the same
+  # steady load go to all four pairs at once; each pair runs a different policy.
+  # Rotation r gives pair k policy (k + r) mod 4, so after 4 rotations every policy
+  # has run once on every pair (pair-to-pair differences cancel out).
+  [ $# -ge 1 ] || { echo "usage: $0 controller <signal.csv> [rate req/s, default 16]"; exit 1; }
+  SIG=$(readlink -f "$1"); RATE="${2:-16}"; ROT="${CTRL_ROTATIONS:-4}"
+  NAME=$(basename "$SIG" .csv | sed 's/ercot_hbhubavg_//; s/_event//')
+  POLS=(uniform_cap shed_only jade_instant jade_capacity)
+  echo ">>> $NAME at $RATE req/s, $ROT rotation(s), ~17 min each"
+  for r in $(seq 0 $((ROT-1))); do
+    echo ">>> rotation $r: $(for k in $(seq 0 $((NPAIRS-1))); do printf "pair%s=%s " $k ${POLS[$(( (k + r) % 4 ))]}; done)"
+    run_pairs 'POL=${POLS[$(( (k + r) % 4 ))]}; D=$L/ctrl_'"$NAME"'_r'"$r"'_$POL; mkdir -p $D; python '"$WORK"'/jade_controller.py --policy $POL --proxy localhost:$AP --model '"$MODEL"' --trace '"$TRACE"' --signal '"$SIG"' --rate '"$RATE"' --prefill-gpu $PG --decode-gpu $DG --seed $(('"$SEED_CTRL"' + 10*'"$r"' + k)) --out-dir $D > $D/console.txt 2>&1'
+    reset_gpus
+    for k in $(seq 0 $((NPAIRS-1))); do tail -n 1 "$S"/pair$k/ctrl_"$NAME"_r"$r"_*/console.txt; done
+    sleep 20
+  done
   ;;
 # ----------------------------------------------------------------------
 mono)
