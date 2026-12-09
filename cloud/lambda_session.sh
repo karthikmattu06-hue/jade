@@ -62,6 +62,11 @@ REP_EVENTS="${REP_EVENTS:-clock:decode:1100 clock:decode:810 cap:decode:150 cloc
 SEED_E1=650; SEED_LEVERS=1650; SEED_ADM=2650; SEED_MONO=3650; SEED_CTRL=4650
 
 export CUDA_DEVICE_ORDER=PCI_BUS_ID      # CUDA index = NVML index = nvidia-smi index
+# FlashInfer compiles some kernels on first use. On 9 Dec the venv's own pip-installed
+# nvcc did not match the CUDA headers ("CUDA compiler and CUDA toolkit headers are
+# incompatible") and vLLM died at startup. Pointing CUDA_HOME at the system toolkit
+# (Lambda Stack: /usr/bin/nvcc + /usr/include, CUDA 12.8) fixed it.
+[ -z "${CUDA_HOME:-}" ] && [ -x /usr/bin/nvcc ] && export CUDA_HOME=/usr
 export HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false
 # Same transport list as every SPORC run and the A6000 diagnosis (variant A).
 # On this box the GPUs are joined by NVLink, so cuda_ipc rides NVLink, not PCIe.
